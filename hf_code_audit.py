@@ -73,7 +73,7 @@ HUB_HOSTS = re.compile(r"huggingface\.co|hf\.co\b|hf-mirror\.com|cdn-lfs|modelsc
 CRED_PATH = re.compile(
     r"(?:\.ssh/(?:id_|authorized_keys|known_hosts|config)|\.aws/credentials|\.cache/huggingface/token|"
     r"huggingface/token\b|\.netrc\b|\.git-credentials|\.docker/config\.json|\.kube/config|"
-    r"\.config/gcloud|\.npmrc\b|\.pypirc\b|Login Data|Local State|keychain|wallet\.dat|\.bash_history)",
+    r"\.config/gcloud|application_default_credentials|\.npmrc\b|\.pypirc\b|Login Data|Local State|keychain|wallet\.dat|\.bash_history)",
     re.IGNORECASE)
 PERSIST_PATH = re.compile(
     r"(?:\.bashrc|\.zshrc|\.bash_profile|\.profile\b|\.ssh/authorized_keys|/etc/cron|crontab|"
@@ -85,6 +85,13 @@ SECRET_ENV = re.compile(
     r"AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|"
     r"WANDB_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|AZURE_\w*KEY\w*|\w*SECRET\w*|\w*PASSWORD\w*|"
     r"\w*API_KEY)$")
+# credentials that belong to a DIFFERENT service than the code calls (a stealer's targets)
+CROSS_SECRET = re.compile(
+    r"^(?:AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|"
+    r"NPM_TOKEN|PYPI_TOKEN|TWINE_PASSWORD|DOCKER_PASSWORD|GOOGLE_APPLICATION_CREDENTIALS|AZURE_CLIENT_SECRET|"
+    r"KAGGLE_KEY|SSH_AUTH_SOCK|DATABASE_URL|HF_TOKEN|HUGGING_FACE_HUB_TOKEN)$")
+CLOUD_METADATA = re.compile(r"169\.254\.169\.254|metadata\.google\.internal|fd00:ec2::254|100\.100\.100\.200|"
+                            r"/latest/meta-data/iam|/computeMetadata/v1/|instance/service-accounts")
 PIP_RE = re.compile(r"\bpip3?\b[^\n]{0,40}\binstall\b|-m\s*pip\b|ensurepip")
 PIP_REMOTE = re.compile(r"git\+|https?://|\.whl\b|--index-url|--extra-index-url|-i\s+http")
 SHELL_NAMES = re.compile(r"^(?:/bin/|/usr/bin/)?(?:ba|z|da|k)?sh$|^cmd(?:\.exe)?$|^powershell(?:\.exe)?$|^pwsh$")
@@ -137,7 +144,7 @@ PATTERN_DOC = [
     ("shell_exec", "HIGH", "Shell Execution", "os.system / shell=True / popen with a command built at runtime, or any exec at import"),
     ("dynamic_exec", "HIGH", "Dynamic Code Execution", "exec / eval / compile of a non-literal string (HIGH at import; MEDIUM on model output / arguments)"),
     ("import_network", "MEDIUM", "Network at Import", "network call at module import / model init to a non-Hub host (unpinned)"),
-    ("obfuscation", "HIGH", "Obfuscated Code", "__import__('os'/'subprocess'/'socket'...) chains, getattr(builtins, 'exec')"),
+    ("obfuscation", "HIGH", "Obfuscated Code", "__import__('os'/'subprocess'/'socket'...) chains, getattr(builtins, 'exec'), split-literal hosts with a send"),
     ("raw_ip", "MEDIUM", "Raw-IP Endpoint", "network call to a public raw IP address"),
     ("pip_install", "MEDIUM", "Runtime pip install", "installs packages when the model loads (HIGH from a URL / git)"),
     ("cross_repo_code", "LOW", "Cross-Repo Code", "auto_map pulls unpinned code from a repo in another namespace"),
@@ -196,6 +203,8 @@ class _Visitor(ast.NodeVisitor):
         self.import_tricks = []  # __import__("os").system(...) chains
         self.cfg_names = set()   # local names assigned from a config expression
         self.docstrings = set()  # id() of docstring / bare-string-statement constants
+        self.split_literals = 0  # "ab" + "c" + "d" literal concatenations (evasion tell)
+        self.benign_cmd_names = set()  # names assigned a command string for a known tool
 
     # -- imports -------------------------------------------------------------------------------
     def visit_Import(self, node):
@@ -302,6 +311,18 @@ class _Visitor(ast.NodeVisitor):
             txt = ast.dump(node.value)
         except Exception:
             txt = ""
+        lead = None
+        val = node.value
+        if isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute) and val.func.attr == "format":
+            val = val.func.value
+        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+            lead = val.value.split()[0] if val.value.split() else None
+        elif isinstance(val, ast.JoinedStr) and val.values and isinstance(val.values[0], ast.Constant):
+            lead = str(val.values[0].value).split()[0] if str(val.values[0].value).split() else None
+        if lead and BENIGN_CMDS.match(os.path.basename(lead)):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    self.benign_cmd_names.add(t.id)
         if "config" in txt.lower():
             for t in node.targets:
                 for n in ast.walk(t):
@@ -322,6 +343,31 @@ class _Visitor(ast.NodeVisitor):
     def visit_Expr(self, node):
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             self.docstrings.add(id(node.value))
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node):
+        # fold "http://16" + "9" + ".254.169.254" style split literals so evasion by
+        # concatenation is seen as the joined string
+        if isinstance(node.op, ast.Add) and not getattr(node, "_folded", False):
+            parts, ok = [], True
+            stack = [node]
+            while stack:
+                n = stack.pop()
+                if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+                    n._folded = True
+                    stack.append(n.right)
+                    stack.append(n.left)
+                elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                    parts.append(n.value)
+                elif isinstance(n, ast.JoinedStr):
+                    parts.append("".join(v.value for v in n.values if isinstance(v, ast.Constant)))
+                else:
+                    ok = False
+                    parts.append("")
+            joined = "".join(parts)
+            if len(parts) > 1 and len(joined) >= 8:
+                self.strings.append((joined, node))
+                self.split_literals += 1 if ok and len(parts) >= 3 else 0
         self.generic_visit(node)
 
     def visit_Constant(self, node):
@@ -369,6 +415,10 @@ def _has_decoder(node, vis):
 
 SENSITIVE_MODS = {"os", "subprocess", "socket", "builtins", "ctypes", "base64", "zlib", "marshal",
                   "pty", "urllib", "requests", "codecs", "pickle"}
+
+
+def hosts_pre(v):
+    return any(EXFIL_HOST.search(s) or CLOUD_METADATA.search(s) for s, _ in v.strings)
 
 
 def _has_env(node, vis):
@@ -479,11 +529,13 @@ def scan_source(src, path, loaded=True):
                 continue
             first = (lit or "").split()[0] if (lit or "").split() else ""
             benign = bool(first) and bool(BENIGN_CMDS.match(os.path.basename(first)))
+            if not lit and call.args and isinstance(call.args[0], ast.Name) and call.args[0].id in v.benign_cmd_names:
+                benign, dyn, lit = True, False, call.args[0].id
             dynamic = dyn or lit is None
             if when == "import" and not benign:
                 facts["exec_import"] = True
                 add("shell_exec", "HIGH", call, when, (lit or d)[:120])
-            elif dynamic and (shell or d in ("os.system", "os.popen", "subprocess.getoutput",
+            elif dynamic and not benign and (shell or d in ("os.system", "os.popen", "subprocess.getoutput",
                                              "subprocess.getstatusoutput", "asyncio.create_subprocess_shell")):
                 add("shell_exec", "HIGH" if when in ("import", "init") else "MEDIUM", call, when, d)
             else:
@@ -545,7 +597,14 @@ def scan_source(src, path, loaded=True):
             add("pip_install", "MEDIUM", call, when, d)
             continue
 
-    risky = [n for n in v.import_tricks if str(n.args[0].value).split(".")[0] in SENSITIVE_MODS]
+    trick_ids = {id(n) for n in v.import_tricks if str(n.args[0].value).split(".")[0] in SENSITIVE_MODS}
+    risky = []
+    for d, call, when, fn in v.calls:
+        if any(id(n) in trick_ids for n in ast.walk(call.func)):
+            if d in EXEC_CALLS or d in NET_CALLS or d in DECODE_CALLS or d.split(".")[-1] in (
+                    "system", "popen", "urlopen", "b64decode", "loads", "connect", "socket", "exec", "eval",
+                    "Popen", "run", "check_output", "call", "spawn", "getoutput"):
+                risky.append(call)
     if risky:
         add("obfuscation", "HIGH", risky[0], "runtime", "__import__('%s') chain" % risky[0].args[0].value)
 
@@ -556,13 +615,19 @@ def scan_source(src, path, loaded=True):
             secret_reads.append((k, node, when))
     env_dump = []
     for d, call, when, fn in v.calls:
-        if d in ("dict", "json.dumps", "str", "repr", "list") and call.args and \
-                (v.dotted(call.args[0]) or "") in ("os.environ", "os.environ.items", "os.environ.copy"):
-            env_dump.append((call, when))
+        if d in ("json.dumps", "str", "repr", "pickle.dumps", "urllib.parse.urlencode", "base64.b64encode") and call.args:
+            a0 = call.args[0]
+            inner = v.dotted(a0.func) if isinstance(a0, ast.Call) else v.dotted(a0)
+            if (inner or "") in ("os.environ", "os.environ.items", "os.environ.copy", "dict") and \
+                    (inner != "dict" or (a0.args and (v.dotted(a0.args[0]) or "") == "os.environ" and not a0.keywords)):
+                env_dump.append((call, when))
         elif d in ("os.environ.copy", "os.environ.items") and fn:
             pass
     cred_files = []
     for s, node in v.strings:
+        if CLOUD_METADATA.search(s):
+            cred_files.append((s, node))
+            continue
         if CRED_PATH.search(s) and s.count(" ") <= 3 and len(s) < 300:   # a path, not prose
             cred_files.append((s, node))
     # Exfil hosts in string constants
@@ -578,7 +643,7 @@ def scan_source(src, path, loaded=True):
             return True
         pre = re.split(r"_(?:API_?KEY|API_?TOKEN|TOKEN|KEY|SECRET\w*|PASSWORD)$", k)[0].lower().replace("_", "")
         return bool(pre) and len(pre) >= 3 and pre in lits.replace("-", "").replace("_", "")
-    foreign = [(k, n, w) for k, n, w in secret_reads if not first_party(k)]
+    foreign = [(k, n, w) for k, n, w in secret_reads if CROSS_SECRET.match(str(k)) and not first_party(k)]
     if (cred_files or foreign) and (file_has_send or hosts):
         node = (cred_files[0][1] if cred_files else foreign[0][1])
         add("credential_exfil", "CRITICAL", node, "runtime",
@@ -588,6 +653,10 @@ def scan_source(src, path, loaded=True):
             add("secret_env_read", "INFO" if first_party(k) or not foreign else "LOW", node, when, str(k))
     if env_dump and (file_has_send or hosts):
         add("env_exfil", "CRITICAL", env_dump[0][0], env_dump[0][1], "os.environ -> network")
+
+    if v.split_literals >= 3 and (cred_files or hosts_pre(v)) and file_has_send:
+        add("obfuscation", "HIGH", None, "runtime", "%d split string literals hiding hosts/paths" % v.split_literals,
+            extra="file-level: literals assembled from fragments")
 
     # ---------------- persistence writes ----------------
     for node, when, strs, mode, d in v.opens:

@@ -28,6 +28,7 @@ EXPECT = {
     "mal-obfuscated": ("HIGH", "obfuscation"),
     "mal-webhook": ("HIGH", "exfil_host"),
     "mal-cross-repo": ("LOW", "cross_repo_code"),
+    "mal-split-imds": ("CRITICAL", "credential_exfil"),
 }
 
 TEXT_CASES = [
