@@ -10,6 +10,17 @@ python hf_code_audit.py ./local-snapshot/         # a downloaded snapshot or a s
 python hf_code_audit.py --text "import os; os.system(input())"
 ```
 
+## Use it from your coding agent
+
+```
+/plugin install hf-code-audit --marketplace eltociear/supply-chain-audit     # Claude Code
+npx skills add eltociear/hf-code-audit                                       # Codex, Cursor and others
+```
+
+Then ask, for example, *"Is this model safe to load with trust_remote_code?"* The agent runs the scanner, reads the flagged code and explains
+what it found. For all 24 ecosystems at once, install
+[supply-chain-audit](https://github.com/eltociear/supply-chain-audit) instead.
+
 ## Why this exists
 
 `AutoModel.from_pretrained(repo, trust_remote_code=True)` downloads whatever `config.json`'s
@@ -123,7 +134,7 @@ These flags are shared by every scanner in the eltociear `*-audit` family and be
 | `--fail-on {critical,high,medium,low,never}` | exit `2` when any target reaches that level. Default `high`, which is the original behaviour. `never` always exits `0` |
 | `--version` | prints `hf-code-audit <version>` |
 
-Exit codes: `0` means no target reached the `--fail-on` level, `2` means at least one did, and `1` is a usage error. If a target can't be fetched or parsed, it's reported with `error` set (in SARIF, as a `toolExecutionNotifications` entry with `executionSuccessful: false`). An error alone doesn't change the exit code, so check `errors` in `--json` if a failed fetch should fail your job.
+Exit codes: `0` means no target reached the `--fail-on` level, `2` means at least one did, and `1` is an error: bad usage, or a target that could not be fetched or parsed (unless another target reached the level). If a target can't be fetched or parsed, it's reported with `error` set (in SARIF, as a `toolExecutionNotifications` entry with `executionSuccessful: false`).
 
 `--json` schema (`eltociear-audit/1`, one shape for the whole family):
 
