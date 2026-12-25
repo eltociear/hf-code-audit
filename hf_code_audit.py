@@ -50,7 +50,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 HUB = os.environ.get("HF_CODE_AUDIT_ENDPOINT", "https://huggingface.co").rstrip("/")
 CONFIG_JSONS = ("config.json", "tokenizer_config.json", "preprocessor_config.json",
@@ -1209,4 +1209,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # A Windows pipe is cp1252 by default: one icon would crash the run and lose the whole report.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.exit(main())
